@@ -1,0 +1,10 @@
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/LICENSE-EUPL-1.2
+!/sunbird-better-folders.patch
+!/plugins-js/
+/plugins-js/*
+!/plugins-js/better-folders.js
+!/plugins-js/LICENSE-GPL-3.0

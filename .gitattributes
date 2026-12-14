@@ -1,0 +1,2 @@
+# A patch with CRLF line endings does not apply.
+*.patch text eol=lf

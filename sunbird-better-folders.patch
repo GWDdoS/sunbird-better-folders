@@ -1,0 +1,1690 @@
+diff --git a/crates/runtime-desktop/src/folder_sidebar.rs b/crates/runtime-desktop/src/folder_sidebar.rs
+new file mode 100644
+index 00000000..f2abdae0
+--- /dev/null
++++ b/crates/runtime-desktop/src/folder_sidebar.rs
+@@ -0,0 +1,504 @@
++//! A second column beside the server list with the open folders' servers, for
++//! `phoenix.ui.showFolderSidebar`.
++//!
++//! Discord draws a folder and, when it is open, the servers in it as one entry
++//! of the list. So the column holds the open folders' entries, drawn by
++//! Discord's own function with their clicks, badges and menus, and while one is
++//! there, the list draws that folder as closed. What the list says is open
++//! never changes, so a press on either copy closes the folder.
++//!
++//! The list's entries are only known by their index, so each folder's is noted
++//! when the list draws it, and an open folder stays in the list until then.
++//!
++//! The column sits inside the list's own element, and what lays out the rest of
++//! the window beside the list is told it is wide enough for both.
++
++use std::{
++   cell::{
++      Cell,
++      RefCell,
++   },
++   ffi::c_void,
++   mem::MaybeUninit,
++   ptr,
++   sync::{
++      Mutex,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::rail::FolderRow;
++
++use crate::{
++   gpui::{
++      self,
++      RawAnyElement,
++      RawDiv,
++      gpui_px,
++      zoomed,
++   },
++   modal,
++   server_folders,
++   server_list::{
++      self,
++      ItemFn,
++   },
++};
++
++/// `fn(out, &Rail, index, row: Row, u32, bool, window, cx) -> out`, which draws
++/// a server or a folder of the list. It takes the row over.
++type RowFn = unsafe extern "C" fn(
++   *mut RawAnyElement,
++   *mut u8,
++   usize,
++   *const u8,
++   usize,
++   usize,
++   usize,
++   usize,
++) -> *mut RawAnyElement;
++/// `fn(out, id, open: bool, window, cx, caller) -> out`, how far a folder is
++/// open.
++type SlideFn =
++   unsafe extern "C" fn(*mut c_void, *mut u8, usize, usize, usize, usize) -> *mut c_void;
++/// `fn(out, window, cx, folder: &u64, &progress) -> out`.
++type PublishFn = unsafe extern "C" fn(*mut c_void, usize, usize, *const u64, usize) -> *mut c_void;
++/// `fn(window, cx, &[&settled, folder: &u64, &open])`.
++type SettleFn = unsafe extern "C" fn(usize, usize, *const [usize; 3]);
++/// `f32 rail()`, the server list's width.
++type WidthFn = unsafe extern "C" fn() -> f32;
++
++const OVERFLOW_SCROLL: u8 = 3;
++/// `Position::Absolute`.
++const POSITION_ABSOLUTE: u8 = 1;
++/// Space under the last server, so the user panel over the bottom of the
++/// column hides none once it is scrolled there.
++const END_PX: f32 = 88.0;
++/// What an empty hashbrown table's control bytes point at.
++static EMPTY: EmptyGroup = EmptyGroup([0xFF; 32]);
++
++#[repr(align(16))]
++struct EmptyGroup([u8; 32]);
++
++static ROW: OnceLock<(RowFn, FolderRow)> = OnceLock::new();
++static SLIDE: OnceLock<SlideFn> = OnceLock::new();
++static PUBLISH: OnceLock<PublishFn> = OnceLock::new();
++static SETTLE: OnceLock<SettleFn> = OnceLock::new();
++static WIDTH: OnceLock<WidthFn> = OnceLock::new();
++/// Plugins that want the column.
++static HOLDERS: Mutex<usize> = Mutex::new(0);
++static WANTED: AtomicBool = AtomicBool::new(false);
++/// Whether the column was drawn last, so the list is twice as wide.
++static WIDE: AtomicBool = AtomicBool::new(false);
++
++/// A folder's entry, as the list last drew it.
++#[derive(Clone, Copy)]
++struct Entry {
++   folder: u64,
++   index:  usize,
++   /// The two arguments after the index.
++   args:   [usize; 2],
++}
++
++thread_local! {
++   /// Drawing a folder of the column as closed for the list.
++   static CLOSED: Cell<bool> = const { Cell::new(false) };
++   /// The entry being drawn for the list.
++   static DRAWING: Cell<Option<(usize, [usize; 2])>> = const { Cell::new(None) };
++   /// The folder the column is drawing, and whether it was that one.
++   static COLUMN: Cell<Option<(u64, bool)>> = const { Cell::new(None) };
++   static ENTRIES: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
++   /// The folders in the column, which the list draws as closed.
++   static SHOWN: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = crate::located::RAIL_FOLDER_ROW
++      .get(ix)
++      .and_then(|row| Ok((row, crate::located::RAIL_WIDTHS.get(ix)?)));
++   let (row, widths) = match found {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("folder sidebar: {err}, no second column");
++         return;
++      },
++   };
++   // SAFETY: the locator found `f32 rail()` there.
++   let _ = WIDTH.set(unsafe { std::mem::transmute::<usize, WidthFn>(widths.rail) });
++   // SAFETY: runs from `prepare` before Discord's threads, and `slide` has the
++   // function's ABI, its return slot first.
++   let Some(original) = (unsafe {
++      crate::hook_sret::<SlideFn>(
++         image,
++         row.slide,
++         slide as *const () as usize,
++         "folder sidebar animation",
++      )
++   }) else {
++      return;
++   };
++   let _ = SLIDE.set(original);
++   // SAFETY: as above, with each function's own ABI.
++   let (Some(publishing), Some(settling)) = (unsafe {
++      (
++         crate::hook_sret::<PublishFn>(
++            image,
++            row.publish,
++            publish as *const () as usize,
++            "folder sidebar progress",
++         ),
++         crate::hook::<SettleFn>(
++            image,
++            row.settle,
++            settle as *const () as usize,
++            "folder sidebar state",
++         ),
++      )
++   }) else {
++      return;
++   };
++   let _ = PUBLISH.set(publishing);
++   let _ = SETTLE.set(settling);
++   for site in widths.sites {
++      // SAFETY: runs before Discord's threads; the detour has the width's
++      // signature.
++      if let Err(err) = unsafe { image.hook_call(site, &[], wide as *const () as usize) } {
++         log::warn!("folder sidebar: width call @ {site:#x}: {err}, no second column");
++         return;
++      }
++   }
++   // SAFETY: as above, with the row renderer's ABI.
++   if let Some(original) = unsafe {
++      crate::hook_sret::<RowFn>(
++         image,
++         row.draw,
++         row_detour as *const () as usize,
++         "folder sidebar rows",
++      )
++   } {
++      let _ = ROW.set((original, row));
++      log::info!("folder sidebar: hooked the folders @ {:#x}", row.draw);
++   }
++}
++
++pub fn ready() -> bool {
++   ROW.get().is_some() && server_folders::ready() && modal::supports_div_id()
++}
++
++/// Holds the column shown until the matching `show(false)`. False where it
++/// can't be drawn.
++pub fn show(hold: bool) -> bool {
++   if !ready() {
++      return false;
++   }
++   let mut holders = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
++   *holders = if hold {
++      *holders + 1
++   } else {
++      holders.saturating_sub(1)
++   };
++   WANTED.store(*holders > 0, Ordering::Release);
++   drop(holders);
++   crate::accessories::invalidate_discord_windows();
++   true
++}
++
++/// The server list's own width.
++fn list_width() -> f32 {
++   // SAFETY: it reads only Discord's density setting.
++   WIDTH.get().map_or(0.0, |width| unsafe { width() })
++}
++
++/// How much wider the column makes the list.
++pub fn extra() -> f32 {
++   if WIDE.load(Ordering::Acquire) {
++      list_width()
++   } else {
++      0.0
++   }
++}
++
++/// What the layout beside the list reads as its width.
++extern "C" fn wide() -> f32 {
++   list_width() + extra()
++}
++
++/// Keeps how far a folder is open apart for the list's closed one, which would
++/// otherwise start the column's over in every frame.
++extern "C" fn slide(
++   out: *mut c_void,
++   id: *mut u8,
++   open: usize,
++   window: usize,
++   cx: usize,
++   caller: usize,
++) -> *mut c_void {
++   let original = *SLIDE.wait();
++   if CLOSED.get()
++      && let Some((_, layout)) = ROW.get()
++      // SAFETY: `id` is the caller's `ElementId`, handed over by address.
++      && unsafe { id.read() } == layout.tag
++   {
++      // SAFETY: that tag's id keeps an integer there, made from the folder's.
++      unsafe {
++         let key = id.add(layout.key);
++         key.write(!key.read());
++      }
++   }
++   // SAFETY: the original runs with Discord's own arguments.
++   unsafe { original(out, id, open, window, cx, caller) }
++}
++
++/// Tells a folder's servers how far it is open. They are only in the column, so
++/// what the list's closed one says goes to a folder that does not exist.
++extern "C" fn publish(
++   out: *mut c_void,
++   window: usize,
++   cx: usize,
++   folder: *const u64,
++   progress: usize,
++) -> *mut c_void {
++   let original = *PUBLISH.wait();
++   if !CLOSED.get() {
++      // SAFETY: the original runs with Discord's own arguments.
++      return unsafe { original(out, window, cx, folder, progress) };
++   }
++   // SAFETY: the caller's folder id, by reference.
++   let nobody = !unsafe { folder.read() };
++   // SAFETY: as above; the id is only read.
++   unsafe { original(out, window, cx, &raw const nobody, progress) }
++}
++
++/// [`publish`], for whether the folder is done opening or closing.
++extern "C" fn settle(window: usize, cx: usize, state: *const [usize; 3]) {
++   let original = *SETTLE.wait();
++   if !CLOSED.get() {
++      // SAFETY: the original runs with Discord's own arguments.
++      return unsafe { original(window, cx, state) };
++   }
++   // SAFETY: the caller's three references, the second to its folder id.
++   let [settled, folder, open] = unsafe { state.read() };
++   // SAFETY: as above.
++   let nobody = !unsafe { ptr::with_exposed_provenance::<u64>(folder).read() };
++   let state = [settled, (&raw const nobody).expose_provenance(), open];
++   // SAFETY: as above; the references are only read during the call.
++   unsafe { original(window, cx, &raw const state) };
++}
++
++/// Runs `draw`, which draws the list's entry `index`.
++pub fn entry<T>(index: usize, args: [usize; 2], draw: impl FnOnce() -> T) -> T {
++   if COLUMN.get().is_some() {
++      return draw();
++   }
++   let outer = DRAWING.replace(Some((index, args)));
++   let drawn = draw();
++   DRAWING.set(outer);
++   drawn
++}
++
++/// The column for the list about to render, and whether the folders in it
++/// changed, so the list must measure its entries again.
++///
++/// # Safety
++///
++/// The arguments are those of a call to the list's render, on GPUI's UI
++/// thread, and `item` is the original that draws an entry.
++pub unsafe fn column(
++   item: ItemFn,
++   rail: *mut u8,
++   window: *mut c_void,
++   cx: *mut c_void,
++) -> (Option<RawDiv>, bool) {
++   let open = if WANTED.load(Ordering::Acquire) {
++      // SAFETY: forwarded from the caller.
++      unsafe { server_folders::open(rail) }
++   } else {
++      Vec::new()
++   };
++   let entries = ENTRIES.with_borrow(|entries| {
++      entries
++         .iter()
++         .filter(|entry| open.contains(&entry.folder))
++         .copied()
++         .collect::<Vec<_>>()
++   });
++   let mut shown = Vec::new();
++   let mut drawn = Vec::new();
++   for entry in entries {
++      let mut out = MaybeUninit::<RawAnyElement>::uninit();
++      COLUMN.set(Some((entry.folder, false)));
++      // SAFETY: Discord's own call for this entry, whose fourth argument is an
++      // `Option` of a box its other caller leaves out too. The render has the
++      // same context.
++      unsafe {
++         item(
++            out.as_mut_ptr(),
++            rail,
++            entry.index,
++            entry.args[0],
++            entry.args[1],
++            0,
++            window as usize,
++            cx as usize,
++         );
++      }
++      if COLUMN.take().is_some_and(|(_, found)| found) {
++         shown.push(entry.folder);
++         // SAFETY: the call above wrote the element.
++         drawn.push(unsafe { out.assume_init() });
++      } else {
++         // The list was rearranged: that entry is another's now. Its element
++         // lives in the frame's arena, which frees it.
++         ENTRIES.with_borrow_mut(|entries| entries.retain(|it| it.folder != entry.folder));
++      }
++   }
++   let changed = SHOWN.with_borrow_mut(|last| {
++      let changed = *last != shown;
++      *last = shown;
++      changed
++   });
++   let column = if drawn.is_empty() { None } else { build(drawn) };
++   if WIDE.swap(column.is_some(), Ordering::AcqRel) != column.is_some() {
++      // What is around the list was laid out with its old width.
++      crate::accessories::invalidate_discord_windows();
++   }
++   if column.is_none() {
++      SHOWN.with_borrow_mut(Vec::clear);
++   }
++   (column, changed)
++}
++
++fn build(drawn: Vec<RawAnyElement>) -> Option<RawDiv> {
++   let mut column = gpui::v_stack(0.0)?;
++   if !modal::set_div_id(&mut column, "sunbird-folder-sidebar") {
++      return None;
++   }
++   gpui::style_div(&mut column, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.lengths(&s.at.inset, gpui_px(0.0));
++      s.length(s.at.padding[2], zoomed(END_PX));
++      s.set(s.at.overflow_y, OVERFLOW_SCROLL);
++   });
++   for mut element in drawn {
++      if !gpui::push_any(&mut column, &mut element) {
++         return None;
++      }
++   }
++   // The column takes its height from this, not from the servers in it, so it
++   // has something to scroll.
++   let mut frame = gpui::raw_div()?;
++   gpui::style_div(&mut frame, |s| {
++      s.length(s.at.size[0], zoomed(list_width()));
++      s.length(s.at.size[1], gpui::W_FULL);
++      s.float(s.at.flex_shrink, 0.0);
++   });
++   Some(gpui::push_div(frame, column))
++}
++
++/// Puts `column` beside the list, whose element `out` holds.
++///
++/// # Safety
++///
++/// `out` holds the `Div` the list's render wrote.
++pub unsafe fn attach(out: *mut u8, column: RawDiv) {
++   let (Some(size), Some(mut row)) = (
++      gpui::layout().map(|layout| layout.div.size),
++      gpui::h_row(0.0, false),
++   ) else {
++      return;
++   };
++   let mut list = RawDiv::zeroed();
++   // SAFETY: moves the list's `Div` out of `out`, which gets the row below.
++   unsafe { ptr::copy_nonoverlapping(out, list.as_mut_ptr(), size) };
++   gpui::style_div(&mut list, |s| {
++      s.length(s.at.size[0], zoomed(list_width()));
++      s.float(s.at.flex_shrink, 0.0);
++   });
++   gpui::style_div(&mut row, |s| {
++      s.lengths(&s.at.size, gpui::W_FULL);
++   });
++   let row = gpui::push_div(gpui::push_div(row, list), column);
++   // SAFETY: `out` has room for a `Div`, and its own was moved out above.
++   unsafe { ptr::copy_nonoverlapping(row.as_ptr(), out, size) };
++}
++
++extern "C" fn row_detour(
++   out: *mut RawAnyElement,
++   rail: *mut u8,
++   index: usize,
++   row: *const u8,
++   a4: usize,
++   a5: usize,
++   a6: usize,
++   a7: usize,
++) -> *mut RawAnyElement {
++   let (original, layout) = *ROW.wait();
++   // SAFETY: the original runs with Discord's own arguments.
++   let draw = || unsafe { original(out, rail, index, row, a4, a5, a6, a7) };
++   if !WANTED.load(Ordering::Acquire) || row.is_null() {
++      return draw();
++   }
++   // SAFETY: a live row, whose first word tells a folder from a server, and
++   // whose folder id the locator found at `layout.id`.
++   let folder = unsafe {
++      (row.cast::<usize>().read_unaligned() != usize::MAX)
++         .then(|| row.offset(layout.id).cast::<u64>().read_unaligned())
++   };
++   if let Some((wanted, _)) = COLUMN.get() {
++      COLUMN.set(Some((wanted, folder == Some(wanted))));
++      return draw();
++   }
++   let Some(folder) = folder else {
++      return draw();
++   };
++   if let Some((index, args)) = DRAWING.get() {
++      note(Entry {
++         folder,
++         index,
++         args,
++      });
++   }
++   if !SHOWN.with_borrow(|shown| shown.contains(&folder)) {
++      return draw();
++   }
++   let Some(table) = server_folders::table(rail) else {
++      return draw();
++   };
++   // SAFETY: the list's set of open folders, only read on this thread, is
++   // empty while the folder is drawn and whole again right after. The words
++   // replaced are those of hashbrown's own empty table.
++   unsafe {
++      let open = table.read_unaligned();
++      table.write_unaligned([(&raw const EMPTY.0).expose_provenance(), 0, 0, 0]);
++      CLOSED.set(true);
++      let drawn = draw();
++      CLOSED.set(false);
++      table.write_unaligned(open);
++      drawn
++   }
++}
++
++/// Notes where the list drew a folder. An open one not yet in the column goes
++/// there at the next render.
++fn note(entry: Entry) {
++   let moved = ENTRIES.with_borrow_mut(|entries| {
++      if let Some(known) = entries.iter_mut().find(|it| it.folder == entry.folder) {
++         let moved = known.index != entry.index;
++         *known = entry;
++         moved
++      } else {
++         entries.push(entry);
++         entries.sort_unstable_by_key(|entry| entry.index);
++         true
++      }
++   });
++   if moved {
++      server_list::invalidate();
++   }
++}
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 450995f3..704a259b 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -45,6 +45,7 @@ pub enum Hold {
+    FavoriteMedia,
+    StreamQuality,
+    CollapsedChannels,
++   FolderSidebar,
+    ExpandRoles,
+    StayAfterForward,
+    OpenUnloadedUsers,
+@@ -79,6 +80,7 @@ impl Hold {
+          Self::FavoriteMedia => "favorite media",
+          Self::StreamQuality => "stream quality",
+          Self::CollapsedChannels => "channel sidebar",
++         Self::FolderSidebar => "folder sidebar",
+          Self::ExpandRoles => "profile roles",
+          Self::StayAfterForward => "forwarding",
+          Self::OpenUnloadedUsers => "user links",
+@@ -134,6 +136,10 @@ fn note(owner: &str, hold: Hold, taken: bool) {
+ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+    let taken = match hold {
+       Hold::CollapsedChannels => sidebar::collapse(true),
++      #[cfg(all(windows, x86_desktop))]
++      Hold::FolderSidebar => crate::folder_sidebar::show(true),
++      #[cfg(not(all(windows, x86_desktop)))]
++      Hold::FolderSidebar => false,
+       Hold::ExpandRoles => roles::acquire(),
+       Hold::StayAfterForward => forward::acquire(),
+       Hold::OpenUnloadedUsers => user_link::acquire(),
+@@ -215,6 +221,12 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          Hold::CollapsedChannels => {
+             sidebar::collapse(false);
+          },
++         #[cfg(all(windows, x86_desktop))]
++         Hold::FolderSidebar => {
++            crate::folder_sidebar::show(false);
++         },
++         #[cfg(not(all(windows, x86_desktop)))]
++         Hold::FolderSidebar => {},
+          Hold::StayAfterForward => forward::release(),
+          Hold::OpenUnloadedUsers => user_link::release(),
+          Hold::ExpandRoles => roles::release(),
+diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
+index c0ed6092..d85c6eac 100644
+--- a/crates/runtime-desktop/src/js/mod.rs
++++ b/crates/runtime-desktop/src/js/mod.rs
+@@ -77,6 +77,8 @@ pub struct Desktop<'js> {
+    pub composer_buttons: RefCell<Vec<(u64, String, Function<'js>)>>,
+    /// `phoenix.ui.addServerListButton` presses by id and plugin.
+    pub rail_buttons:     RefCell<Vec<(u64, String, Function<'js>)>>,
++   /// `phoenix.ui.onServerFolders` handlers by id and plugin.
++   pub server_folders:   RefCell<Vec<(u64, String, Function<'js>)>>,
+    /// `phoenix.ui.addShortcut` handlers by id and plugin.
+    pub shortcuts:        RefCell<Vec<(u64, String, Shortcut, Function<'js>)>>,
+    /// `phoenix.ui.addUserPanel` panels by id and plugin.
+@@ -192,6 +194,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+ 
+    ui::unload_composer_buttons(&registry, name);
+    ui::unload_rail_buttons(&registry, name);
++   ui::unload_server_folders(&registry, name);
+ 
+    registry
+       .shortcuts
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index ba316699..c5daf83b 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -96,6 +96,7 @@ use crate::{
+       self,
+       Notice,
+    },
++   server_folders,
+    server_list,
+    server_tooltip,
+    shortcuts,
+@@ -2200,6 +2201,90 @@ fn add_server_list_button<'js>(
+    Ok(remove)
+ }
+ 
++/// `phoenix.ui.onServerFolders`: hears which server folders are open and which
++/// server is on screen, once at first and then when either changes.
++fn on_server_folders<'js>(
++   ctx: &Ctx<'js>,
++   plugin: &str,
++   handler: Function<'js>,
++) -> rquickjs::Result<Function<'js>> {
++   static NEXT_HANDLER: AtomicU64 = AtomicU64::new(1);
++
++   if !server_folders::ready() {
++      return noop_handle(ctx);
++   }
++   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
++      return noop_handle(ctx);
++   };
++   let id = NEXT_HANDLER.fetch_add(1, Ordering::Relaxed);
++   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
++      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
++         let mut handlers = registry.server_folders.borrow_mut();
++         handlers.retain(|(known, ..)| *known != id);
++         if handlers.is_empty() {
++            server_folders::watch(false);
++         }
++      }
++   })?;
++   registry
++      .server_folders
++      .borrow_mut()
++      .push((id, plugin.to_owned(), handler));
++   server_folders::watch(true);
++   Ok(remove)
++}
++
++/// `phoenix.ui.setServerFolder`: opens or closes a server folder by id. False
++/// where the server list could not be hooked.
++fn set_server_folder(ctx: &Ctx<'_>, folder: &str, open: bool) -> rquickjs::Result<bool> {
++   let folder = folder
++      .parse::<u64>()
++      .map_err(|_| Exception::throw_type(ctx, "a folder id is a string of digits"))?;
++   if !server_folders::ready() {
++      return Ok(false);
++   }
++   server_folders::set(folder, open);
++   Ok(true)
++}
++
++/// Drops the server folder handlers `plugin` added.
++pub fn unload_server_folders(registry: &Desktop<'_>, plugin: &str) {
++   let mut handlers = registry.server_folders.borrow_mut();
++   let before = handlers.len();
++   handlers.retain(|(_, owner, _)| owner != plugin);
++   if handlers.len() != before && handlers.is_empty() {
++      server_folders::watch(false);
++   }
++}
++
++/// Runs plugins' `onServerFolders` handlers.
++pub fn server_folders_changed(engine: &Engine, state: &server_folders::State) {
++   engine.with(|ctx| {
++      let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
++         return;
++      };
++      let handlers = registry
++         .server_folders
++         .borrow()
++         .iter()
++         .map(|(_, plugin, handler)| (plugin.clone(), handler.clone()))
++         .collect::<Vec<_>>();
++      drop(registry);
++      for (plugin, handler) in handlers {
++         let run = || -> rquickjs::Result<()> {
++            let arg = Object::new(ctx.clone())?;
++            let open = state.open.iter().map(u64::to_string).collect::<Vec<_>>();
++            arg.set("open", open)?;
++            arg.set("guildId", state.guild.map(|guild| guild.to_string()))?;
++            handler.call::<_, Value<'_>>((arg,)).map(|_| ())
++         };
++         if let Err(err) = run().catch(&ctx) {
++            log::error!("[{plugin}] onServerFolders: {err}");
++         }
++      }
++   });
++}
++
+ /// Drops the server list buttons `plugin` added.
+ pub fn unload_rail_buttons(registry: &Desktop<'_>, plugin: &str) {
+    let mut gone = Vec::new();
+@@ -2630,6 +2715,19 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+          add_server_list_button(&ctx, &rail_owner, &options)
+       })?,
+    )?;
++   let folders_owner = plugin.to_owned();
++   ui.set(
++      "onServerFolders",
++      Function::new(ctx.clone(), move |ctx: Ctx<'js>, handler: Function<'js>| {
++         on_server_folders(&ctx, &folders_owner, handler)
++      })?,
++   )?;
++   ui.set(
++      "setServerFolder",
++      Function::new(ctx.clone(), |ctx: Ctx<'js>, folder: String, open: bool| {
++         set_server_folder(&ctx, &folder, open)
++      })?,
++   )?;
+ 
+    let action_owner = plugin.to_owned();
+    ui.set(
+@@ -2681,6 +2779,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+          })?,
+       )?;
+    }
++   #[cfg(all(windows, x86_desktop))]
++   if crate::folder_sidebar::ready() {
++      let column_owner = plugin.to_owned();
++      ui.set(
++         "showFolderSidebar",
++         Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
++            hold_handle(&ctx, &column_owner, Hold::FolderSidebar)
++         })?,
++      )?;
++   }
+    if forward::ready() {
+       let stay_owner = plugin.to_owned();
+       ui.set(
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index b5066186..6ef8877b 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -86,6 +86,9 @@ mod roles;
+ mod rows;
+ mod safe_mode;
+ mod selectable;
++#[cfg(all(windows, x86_desktop))]
++mod folder_sidebar;
++mod server_folders;
+ mod server_list;
+ mod server_tooltip;
+ mod settings;
+@@ -514,7 +517,11 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    feature("counts", || counts::install(&image, &ix));
+    feature("server_tooltip", || server_tooltip::install(&image, &ix));
+    feature("folder_icons", || folder_icons::install(&image, &ix));
++   // Reads the folder's and the list's code, which `server_list` hooks.
++   feature("server_folders", || server_folders::install(&ix));
+    feature("server_list", || server_list::install(&image, &ix));
++   #[cfg(all(windows, x86_desktop))]
++   feature("folder_sidebar", || folder_sidebar::install(&image, &ix));
+    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
+    #[cfg(x86_desktop)]
+    feature("favorite_media", || favorite_media::install(&image, &ix));
+diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
+index ead4eaf4..c3965119 100644
+--- a/crates/runtime-desktop/src/located.rs
++++ b/crates/runtime-desktop/src/located.rs
+@@ -56,6 +56,7 @@ use phoenix_sigs::{
+       channel::{
+          self,
+          ChannelSidebar,
++         RailWidths,
+       },
+       chat::{
+          self,
+@@ -127,6 +128,8 @@ use phoenix_sigs::{
+       },
+       rail::{
+          self,
++         FolderRow,
++         Folders,
+          List,
+       },
+       rows::{
+@@ -400,11 +403,17 @@ pub static SELECTABLE: Locator<Selectable> =
+ pub static SELECTION_COPY: Locator<usize> =
+    Locator::new("selectable::copy_selection", |ix| selectable::copy_selection(ix));
+ pub static RAIL_LIST: Locator<List> = Locator::new("rail::list", |ix| rail::list(ix));
++pub static RAIL_FOLDERS: Locator<Folders> =
++   Locator::new("rail::folders", |ix| rail::folders(ix));
++pub static RAIL_FOLDER_ROW: Locator<FolderRow> =
++   Locator::new("rail::folder_row", |ix| rail::folder_row(ix));
+ pub static RAIL_ITEM: Locator<usize> = Locator::new("rail::item", |ix| rail::item(ix));
+ pub static DISMISS_STACK: Locator<DismissStack> =
+    Locator::new("dismiss_stack::dismiss_stack", |ix| {
+       dismiss_stack::dismiss_stack(ix)
+    });
++pub static RAIL_WIDTHS: Locator<RailWidths> =
++   Locator::new("channel::rail_widths", |ix| channel::rail_widths(ix));
+ pub static CHANNEL_SIDEBAR: Locator<ChannelSidebar> =
+    Locator::new("channel::channel_sidebar", |ix| {
+       channel::channel_sidebar(ix)
+@@ -499,8 +508,11 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+       &SELECTABLE,
+       &SELECTION_COPY,
+       &RAIL_ITEM,
++      &RAIL_FOLDERS,
++      &RAIL_FOLDER_ROW,
+       &DISMISS_STACK,
+       &CHANNEL_SIDEBAR,
++      &RAIL_WIDTHS,
+       &STREAM_QUALITY,
+       &SERVER_TOOLTIP,
+       #[cfg(x86_desktop)]
+diff --git a/crates/runtime-desktop/src/server_folders.rs b/crates/runtime-desktop/src/server_folders.rs
+new file mode 100644
+index 00000000..841aee6d
+--- /dev/null
++++ b/crates/runtime-desktop/src/server_folders.rs
+@@ -0,0 +1,307 @@
++//! The server list's folders, for `phoenix.ui.onServerFolders` and
++//! `phoenix.ui.setServerFolder`.
++//!
++//! `server_list`'s detour on the list's render calls [`before_render`] with
++//! Discord's live `Rail`. Changes plugins asked for run there the way
++//! Discord's own "collapse all" does them, by saving the setting and filling
++//! the list's copy from it, and what the list then holds goes to plugins.
++
++use std::{
++   ffi::c_void,
++   panic::{
++      self,
++      AssertUnwindSafe,
++   },
++   sync::{
++      Mutex,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++      mpsc,
++   },
++};
++
++use phoenix_sigs::locate::rail::Folders;
++
++use crate::{
++   js,
++   server_list,
++};
++
++/// What the list shows.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct State {
++   /// The open folders' ids, ascending.
++   pub open:  Vec<u64>,
++   /// The server on screen.
++   pub guild: Option<u64>,
++}
++
++type GlobalFn = unsafe extern "C" fn(*mut c_void) -> *const c_void;
++type StoreFn = unsafe extern "C" fn(*const c_void) -> *const c_void;
++type SetFn = unsafe extern "C" fn(*const c_void, u64, bool);
++type SyncFn = unsafe extern "C" fn(*mut u8, *mut c_void);
++
++struct Found {
++   folders: Folders,
++   global:  GlobalFn,
++   store:   StoreFn,
++   set:     SetFn,
++   sync:    SyncFn,
++}
++
++/// More open folders than this means the set was misread.
++const MAX_BUCKETS: usize = 1 << 12;
++
++static FOUND: OnceLock<Found> = OnceLock::new();
++/// Folders to open or close at the next render, in order.
++static CHANGES: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
++/// Read before every render.
++static PENDING: AtomicBool = AtomicBool::new(false);
++/// Whether a plugin listens.
++static WATCHED: AtomicBool = AtomicBool::new(false);
++static LAST: Mutex<Option<State>> = Mutex::new(None);
++
++pub fn install(ix: &crate::located::LazyIndex<'_>) {
++   let folders = match crate::located::RAIL_FOLDERS.get(ix) {
++      Ok(folders) => folders,
++      Err(err) => {
++         log::warn!("server folders: {err}, plugins cannot open or close them");
++         return;
++      },
++   };
++   // SAFETY: the locator found functions of these signatures there, and their
++   // arguments are all words, which Rust's ABI passes as C's does.
++   let found = unsafe {
++      Found {
++         folders,
++         global: std::mem::transmute::<usize, GlobalFn>(folders.global),
++         store: std::mem::transmute::<usize, StoreFn>(folders.store),
++         set: std::mem::transmute::<usize, SetFn>(folders.set),
++         sync: std::mem::transmute::<usize, SyncFn>(folders.sync),
++      }
++   };
++   let _ = FOUND.set(found);
++   log::info!("server folders: found the setter @ {:#x}", folders.set);
++}
++
++/// Whether folders can be read and set, which takes the list's render too.
++pub fn ready() -> bool {
++   FOUND.get().is_some() && server_list::ready()
++}
++
++/// Opens or closes `folder` when the list next draws, which this asks for.
++pub fn set(folder: u64, open: bool) {
++   let mut changes = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
++   changes.retain(|&(id, _)| id != folder);
++   changes.push((folder, open));
++   PENDING.store(true, Ordering::Release);
++   drop(changes);
++   server_list::invalidate();
++}
++
++/// Starts or stops reading the list. Starting forgets the last state, so a new
++/// listener hears the current one.
++pub fn watch(on: bool) {
++   WATCHED.store(on, Ordering::Release);
++   if on {
++      *LAST.lock().unwrap_or_else(PoisonError::into_inner) = None;
++      server_list::invalidate();
++   }
++}
++
++/// Runs what plugins asked for and tells them what changed.
++///
++/// # Safety
++///
++/// `rail` and `cx` are the arguments of a call to the list's render, on GPUI's
++/// UI thread.
++pub unsafe fn before_render(rail: *mut u8, cx: *mut c_void) {
++   let Some(found) = FOUND.get() else {
++      return;
++   };
++   if PENDING.swap(false, Ordering::AcqRel) {
++      let changes = std::mem::take(&mut *CHANGES.lock().unwrap_or_else(PoisonError::into_inner));
++      // SAFETY: forwarded from the caller. The render has drawn nothing yet,
++      // so this is the order a press on a folder leaves: saved, then filled,
++      // then drawn.
++      unsafe {
++         let store = (found.store)((found.global)(cx));
++         for (folder, open) in changes {
++            (found.set)(store, folder, open);
++         }
++         (found.sync)(rail, cx);
++      }
++   }
++   if WATCHED.load(Ordering::Acquire) {
++      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
++         // SAFETY: forwarded from the caller.
++         if let Some(state) = unsafe { read(&found.folders, rail) } {
++            publish(state);
++         }
++      }));
++   }
++}
++
++/// # Safety
++///
++/// `rail` is Discord's live `Rail`.
++unsafe fn read(folders: &Folders, rail: *const u8) -> Option<State> {
++   // SAFETY: the located fields sit in the live `Rail`, an `Option<u64>` as a
++   // tag word and its value.
++   let guild = unsafe {
++      let [tag, id] = rail
++         .offset(folders.selected)
++         .cast::<[u64; 2]>()
++         .read_unaligned();
++      (tag == 1).then_some(id)
++   };
++   // SAFETY: a `HashSet<u64, _>` starts with its table there.
++   let open = unsafe { ids(rail.offset(folders.expanded).cast()) }?;
++   Some(State { open, guild })
++}
++
++/// The ids in a hashbrown table: its control bytes, its bucket mask, the
++/// inserts it has left and its count, a word each. Entry `i` sits `i + 1` words
++/// before the control bytes, and is filled when control byte `i` is below 0x80.
++///
++/// # Safety
++///
++/// `table` is a live `RawTable<u64>`.
++unsafe fn ids(table: *const usize) -> Option<Vec<u64>> {
++   // SAFETY: forwarded from the caller.
++   let [ctrl, mask, _, count] = unsafe { table.cast::<[usize; 4]>().read_unaligned() };
++   if count == 0 {
++      return Some(Vec::new());
++   }
++   let buckets = mask.checked_add(1)?;
++   if ctrl == 0
++      || !ctrl.is_multiple_of(align_of::<u64>())
++      || !buckets.is_power_of_two()
++      || buckets > MAX_BUCKETS
++      || count >= buckets
++   {
++      return None;
++   }
++   let entries = std::ptr::with_exposed_provenance::<u64>(ctrl);
++   let ctrl = entries.cast::<u8>();
++   let mut found = (0..buckets)
++      // SAFETY: a table has one control byte for each bucket.
++      .filter(|&at| unsafe { ctrl.add(at).read() } < 0x80)
++      // SAFETY: bucket `at` is filled, so its entry is there.
++      .map(|at| unsafe { entries.sub(at + 1).read() })
++      .collect::<Vec<_>>();
++   if found.len() != count {
++      return None;
++   }
++   found.sort_unstable();
++   Some(found)
++}
++
++/// The open folders of the list `rail`.
++///
++/// # Safety
++///
++/// `rail` is Discord's live `Rail`.
++#[cfg(all(windows, x86_desktop))]
++pub unsafe fn open(rail: *mut u8) -> Vec<u64> {
++   table(rail)
++      // SAFETY: forwarded from the caller.
++      .and_then(|table| unsafe { ids(table.cast()) })
++      .unwrap_or_default()
++}
++
++/// Where the list `rail` keeps its set of open folders: the words [`ids`]
++/// reads.
++#[cfg(all(windows, x86_desktop))]
++pub fn table(rail: *mut u8) -> Option<*mut [usize; 4]> {
++   let found = FOUND.get()?;
++   Some(rail.wrapping_offset(found.folders.expanded).cast())
++}
++
++fn publish(state: State) {
++   let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
++   if last.as_ref() == Some(&state) {
++      return;
++   }
++   *last = Some(state.clone());
++   drop(last);
++   if let Some(tx) = worker() {
++      let _ = tx.send(state);
++   }
++}
++
++/// The thread that runs plugins' handlers, kept only once it started.
++fn worker() -> Option<&'static mpsc::Sender<State>> {
++   static WORKER: OnceLock<mpsc::Sender<State>> = OnceLock::new();
++   if let Some(tx) = WORKER.get() {
++      return Some(tx);
++   }
++   // Only the UI thread gets here, so there is no race to start it.
++   let (tx, rx) = mpsc::channel::<State>();
++   let spawned = std::thread::Builder::new()
++      .name("sunbird-server-folders".to_owned())
++      .spawn(move || {
++         while let Ok(state) = rx.recv() {
++            if let Some(engine) = phoenix_runtime::engine() {
++               js::ui::server_folders_changed(&engine, &state);
++            }
++         }
++      });
++   match spawned {
++      Ok(_) => Some(WORKER.get_or_init(|| tx)),
++      Err(err) => {
++         log::warn!("server folders: no thread for plugins' handlers: {err}");
++         None
++      },
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::ids;
++
++   /// A table of 8 buckets with `filled` entries, as hashbrown lays one out.
++   fn table(filled: &[(usize, u64)], count: usize) -> Option<Vec<u64>> {
++      #[repr(C, align(8))]
++      struct Table {
++         entries: [u64; 8],
++         ctrl:    [u8; 24],
++      }
++      let mut memory = Table {
++         entries: [0xDEAD; 8],
++         ctrl:    [0xFF; 24],
++      };
++      for &(at, id) in filled {
++         memory.entries[7 - at] = id;
++         memory.ctrl[at] = 0x11;
++      }
++      let ctrl = (&raw const memory).cast::<u8>().wrapping_add(64);
++      let head = [ctrl.expose_provenance(), 7, 0, count];
++      // SAFETY: `head` describes `memory`, which outlives the call.
++      unsafe { ids(head.as_ptr()) }
++   }
++
++   #[test]
++   fn reads_filled_buckets() {
++      assert_eq!(
++         table(&[(0, 30), (5, 10), (7, 20)], 3),
++         Some(vec![10, 20, 30])
++      );
++   }
++
++   #[test]
++   fn empty_table_is_never_followed() {
++      let head = [8_usize, 0, 0, 0];
++      // SAFETY: an empty table's pointers are not read.
++      assert_eq!(unsafe { ids(head.as_ptr()) }, Some(Vec::new()));
++   }
++
++   #[test]
++   fn refuses_a_count_the_control_bytes_do_not_match() {
++      assert_eq!(table(&[(1, 10)], 2), None);
++   }
++}
+diff --git a/crates/runtime-desktop/src/server_list.rs b/crates/runtime-desktop/src/server_list.rs
+index 10bfc2f1..2812d403 100644
+--- a/crates/runtime-desktop/src/server_list.rs
++++ b/crates/runtime-desktop/src/server_list.rs
+@@ -62,7 +62,7 @@ pub struct Button {
+ /// word before the window from build 2383. The small arguments ride in whole
+ /// registers or stack slots, so all pass through as `usize`, and older builds
+ /// never read the extra last one.
+-type ItemFn = unsafe extern "C" fn(
++pub type ItemFn = unsafe extern "C" fn(
+    *mut RawAnyElement,
+    *mut u8,
+    usize,
+@@ -196,6 +196,22 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut
+    // The jump is written just before `HEIGHTS` is set, all before Discord
+    // runs.
+    let heights = HEIGHTS.wait();
++   if !rail.is_null() {
++      // SAFETY: Discord's own arguments to the list's render.
++      unsafe { crate::server_folders::before_render(rail, cx) };
++   }
++   #[cfg(all(windows, x86_desktop))]
++   let column = match ORIGINAL.get() {
++      Some(&item) if !rail.is_null() => {
++         // SAFETY: Discord's own arguments to the list's render.
++         let (column, changed) = unsafe { crate::folder_sidebar::column(item, rail, window, cx) };
++         if changed {
++            REMEASURE.store(true, Ordering::Release);
++         }
++         column
++      },
++      _ => None,
++   };
+    if !rail.is_null() && REMEASURE.swap(false, Ordering::AcqRel) {
+       // SAFETY: Discord hands its live `Rail`, whose list field points at the
+       // box of its `RefCell`d state, an `Rc` allocation and so 8-aligned.
+@@ -219,7 +235,18 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut
+       }
+    }
+    // SAFETY: the trampoline runs the original with Phoenix's arguments.
+-   unsafe { (heights.render)(out, rail, window, cx) }
++   let draw = || unsafe { (heights.render)(out, rail, window, cx) };
++   #[cfg(not(all(windows, x86_desktop)))]
++   return draw();
++   #[cfg(all(windows, x86_desktop))]
++   {
++      let returned = draw();
++      if let Some(column) = column {
++         // SAFETY: the render wrote its `Div` there.
++         unsafe { crate::folder_sidebar::attach(returned, column) };
++      }
++      returned
++   }
+ }
+ 
+ extern "C" fn item(
+@@ -236,7 +263,11 @@ extern "C" fn item(
+    // runs.
+    let original = *ORIGINAL.wait();
+    // SAFETY: the trampoline runs the original with Phoenix's arguments.
+-   let returned = unsafe { original(out, rail, index, a3, a4, a5, a6, a7) };
++   let draw = || unsafe { original(out, rail, index, a3, a4, a5, a6, a7) };
++   #[cfg(not(all(windows, x86_desktop)))]
++   let returned = draw();
++   #[cfg(all(windows, x86_desktop))]
++   let returned = crate::folder_sidebar::entry(index, [a3, a4], draw);
+    if index == HOME && !returned.is_null() {
+       let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(returned)));
+    }
+diff --git a/crates/runtime-desktop/src/sidebar.rs b/crates/runtime-desktop/src/sidebar.rs
+index 94bafb93..0eeeca89 100644
+--- a/crates/runtime-desktop/src/sidebar.rs
++++ b/crates/runtime-desktop/src/sidebar.rs
+@@ -59,6 +59,9 @@ thread_local! {
+    /// Inside `column` or `publish`, whose width reads answer the rail while
+    /// collapsed. The settings save reads the width outside them.
+    static LAYOUT: Cell<bool> = const { Cell::new(false) };
++   /// Inside `publish`.
++   #[cfg(all(windows, x86_desktop))]
++   static PUBLISHING: Cell<bool> = const { Cell::new(false) };
+ }
+ 
+ /// Hooks the width getter, its two layout callers and the handle's gate from
+@@ -212,7 +215,13 @@ unsafe extern "C" fn width_detour(root: *const c_void, cx: *const c_void) -> f32
+    }
+    let width = *WIDTH.wait();
+    // SAFETY: forwards the getter's own arguments.
+-   unsafe { width(root, cx) }
++   let width = unsafe { width(root, cx) };
++   // A second column widens what other views see, not the channel column.
++   #[cfg(all(windows, x86_desktop))]
++   if PUBLISHING.get() {
++      return width + crate::folder_sidebar::extra();
++   }
++   width
+ }
+ 
+ unsafe extern "C" fn column_detour(root: *const c_void, cx: *const c_void) -> f32 {
+@@ -235,8 +244,12 @@ unsafe extern "C" fn column_width_detour(root: *const c_void, cx: *const c_void)
+ unsafe extern "C" fn publish_detour(root: *const c_void, target: *const c_void, cx: *const c_void) {
+    let publish = *PUBLISH.wait();
+    let outer = LAYOUT.replace(true);
++   #[cfg(all(windows, x86_desktop))]
++   PUBLISHING.set(true);
+    // SAFETY: forwards the publish's own arguments.
+    unsafe { publish(root, target, cx) };
++   #[cfg(all(windows, x86_desktop))]
++   PUBLISHING.set(false);
+    LAYOUT.set(outer);
+ }
+ 
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 25a10ed3..c2d0ed06 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1680,6 +1680,19 @@ declare namespace Phoenix {
+     /// from before it, and a no-op where the server list could not be hooked. `update` changes the
+     /// label (only `label` is read).
+     addServerListButton?(options: { label: string; onPress(): void }): ButtonRemover;
++    /// Hears which server folders are open in the server list and which server is on screen
++    /// (`guildId`, null in DMs): once with what it shows now, then whenever either changes, however
++    /// it did. Runs off Discord's UI thread. Desktop only, absent on runtimes from before it, and
++    /// never called where the server list could not be hooked.
++    onServerFolders?(handler: (state: { open: string[]; guildId: string | null }) => void): Remover;
++    /// Opens or closes a server folder by id (`guild_folders` in the account's settings), saved the
++    /// way Discord saves a press on it. Desktop only, absent on runtimes from before it. False
++    /// where the server list could not be hooked.
++    setServerFolder?(folderId: string, open: boolean): boolean;
++    /// Shows the servers of open folders in a second column beside the server list, where those
++    /// folders then look closed, until the returned function runs. Windows only, and absent where
++    /// the folders could not be hooked.
++    showFolderSidebar?(): Remover;
+     /// A row in the message long-press menu, above Delete. The menu closes on press.
+     addMessageAction(options: {
+       label: string;
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 6da648f8..2b590d8c 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -1858,6 +1858,48 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "server list folders",
++      families: DESKTOP,
++      run:      |ix| {
++         let found = rail::folders(ix)?;
++         Ok(format!(
++            "open at self+{:#x}, server at self+{:#x}, store {:#x}({:#x}(cx)), set {:#x}, sync \
++             {:#x}",
++            found.expanded, found.selected, found.store, found.global, found.set, found.sync
++         ))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "server list folder rows",
++      families: DESKTOP,
++      run:      |ix| {
++         let found = rail::folder_row(ix)?;
++         Ok(format!(
++            "draw {}, id at row+{:#x}, slide {}, publish {}, settle {}",
++            hookable(ix, found.draw)?,
++            found.id,
++            hookable(ix, found.slide)?,
++            hookable(ix, found.publish)?,
++            hookable(ix, found.settle)?
++         ))
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "server list width",
++      families: DESKTOP,
++      run:      |ix| {
++         channel::rail_widths(ix).map(|found| {
++            format!(
++               "{:#x} read @ {:x?}, column {:#x}",
++               found.rail, found.sites, found.column
++            )
++         })
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "server tooltip",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/channel.rs b/crates/sigs/src/locate/channel.rs
+index 9b7bb2e2..8045cbf9 100644
+--- a/crates/sigs/src/locate/channel.rs
++++ b/crates/sigs/src/locate/channel.rs
+@@ -165,6 +165,70 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
+    })
+ }
+ 
++/// The server list's width and the calls that lay out what is beside it.
++#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
++pub struct RailWidths {
++   /// `f32 rail()`.
++   pub rail:   usize,
++   /// `f32 column(cx..)`, the channel column's width as other views work it
++   /// out: what [`ChannelSidebar::publish`] handed over, less the rail and its
++   /// border.
++   pub column: usize,
++   /// The calls of `rail` in `column`, and in each function that adds the two
++   /// up: `Workspace::render`, the user panel's and the chat's layout.
++   pub sites:  Vec<usize>,
++}
++
++/// Finds [`RailWidths`], on builds that keep [`ChannelSidebar::publish`] a
++/// function of its own.
++///
++/// `column` is the small function that reads the published width, then the
++/// rail's, and calls nothing else. The render calls it and `publish`.
++pub fn rail_widths(ix: &Index<'_>) -> Found<RailWidths> {
++   let sidebar = channel_sidebar(ix)?;
++   let publishers = ix
++      .func(sidebar.publish)?
++      .callers()
++      .iter()
++      .map(|func| func.start)
++      .collect::<Vec<_>>();
++   let readers = ix.func(sidebar.rail)?.callers();
++   let columns = readers
++      .iter()
++      .filter(|func| {
++         func.start != sidebar.column
++            && func.size() <= SMALL
++            && straight(func)
++            && matches!(flat_calls(func)[..], [_, (_, rail)] if rail == sidebar.rail)
++            && publishers
++               .iter()
++               .all(|publisher| func.callers().iter().any(|caller| caller.start == *publisher))
++      })
++      .map(|func| func.start)
++      .collect::<Vec<_>>();
++   let column = one("the channel column's published width", &columns)?;
++   let mut wide = ix
++      .func(column)?
++      .callers()
++      .iter()
++      .map(|func| func.start)
++      .collect::<Vec<_>>();
++   wide.push(column);
++   let sites = ix
++      .call_sites(sidebar.rail)
++      .into_iter()
++      .filter(|&site| {
++         ix.function(site)
++            .is_some_and(|func| wide.contains(&func.start))
++      })
++      .collect();
++   Ok(RailWidths {
++      rail: sidebar.rail,
++      column,
++      sites,
++   })
++}
++
+ /// Whether `func` runs to its one `ret` without branching, as the width
+ /// getter does. A sibling reading the same state branches on its variant.
+ fn straight(func: &Func<'_>) -> bool {
+diff --git a/crates/sigs/src/locate/rail.rs b/crates/sigs/src/locate/rail.rs
+index 0623b902..4acceec2 100644
+--- a/crates/sigs/src/locate/rail.rs
++++ b/crates/sigs/src/locate/rail.rs
+@@ -14,7 +14,10 @@ use crate::{
+       Value,
+       flow,
+    },
+-   locate::x86_frame,
++   locate::{
++      elements,
++      x86_frame,
++   },
+    one,
+ };
+ 
+@@ -24,6 +27,9 @@ pub const HOME: &[u8] = b"rail-home";
+ pub const FOLDER: &[u8] = b"rail-folder";
+ /// The list's element id, which the server list's render names it with.
+ pub const LIST: &[u8] = b"rail-list";
++/// The key Discord kept the open folders under before `guilds_bar`'s, which
++/// only the reader that moves them over still names.
++const OPEN_FOLDERS: &[u8] = b"tui.rail.open_folders";
+ /// The list state's source, whose `RefCell` borrow panics `remeasure` names.
+ const LIST_SOURCE: &str = "virtual_list/state.rs";
+ /// The places that draw an entry, all in the server list's own code with its
+@@ -52,6 +58,24 @@ pub struct List {
+    pub remeasure: usize,
+ }
+ 
++/// The server list's open folders, and what opens and closes one.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct Folders {
++   /// Where `Rail` keeps the ids of its open folders, a
++   /// `HashSet<u64, RandomState>`.
++   pub expanded: isize,
++   /// Where `Rail` keeps the server on screen, an `Option<u64>`.
++   pub selected: isize,
++   /// `fn(cx) -> &Global`, then `fn(&Global) -> &Store`.
++   pub global:   usize,
++   pub store:    usize,
++   /// `fn(&Store, folder: u64, open: bool)`, which saves the setting. Unlike
++   /// the press on a folder it reports nothing to Discord's analytics.
++   pub set:      usize,
++   /// `fn(&mut Rail, cx)`, which fills [`Self::expanded`] from the setting.
++   pub sync:     usize,
++}
++
+ /// `fn(out: &mut AnyElement, &Rail, index: usize, u32, bool, window, cx) ->
+ /// out`, which draws the server list's entry `index`: Home first, then the
+ /// notifications, the servers and the folders.
+@@ -144,6 +168,270 @@ pub fn list(ix: &Index<'_>) -> Found<List> {
+    })
+ }
+ 
++/// The server list's open folders.
++///
++/// The loader of [`OPEN_FOLDERS`] reads the setting for three callers: the
++/// toggle a press on a folder runs, the setter, which is the toggle without
++/// its analytics call, and a copy for the one function that fills `Rail`'s set.
++pub fn folders(ix: &Index<'_>) -> Found<Folders> {
++   let reader = loader(ix, OPEN_FOLDERS)?;
++   let callers = ix
++      .func(reader)?
++      .callers()
++      .iter()
++      .map(|func| {
++         let mut calls = func.calls();
++         calls.sort_unstable();
++         calls.dedup();
++         (func.start, calls)
++      })
++      .collect::<Vec<_>>();
++   if callers.len() != 3 {
++      return Err(format!(
++         "the open folders are read by {} functions, not 3",
++         callers.len()
++      ));
++   }
++   let mut pairs = Vec::new();
++   for (set, calls) in &callers {
++      for (toggle, more) in &callers {
++         if more.len() == calls.len() + 1 && calls.iter().all(|call| more.contains(call)) {
++            pairs.push((*set, *toggle));
++         }
++      }
++   }
++   let (set, toggle) = one("the folder setter and toggle", &pairs)?;
++   let copies = callers
++      .iter()
++      .map(|&(func, _)| func)
++      .filter(|&func| func != set && func != toggle)
++      .collect::<Vec<_>>();
++   let copy = one("the open folders' copy", &copies)?;
++   let sync = ix
++      .func(copy)?
++      .callers()
++      .one("what fills the open folders")?
++      .start;
++   let calls = ix
++      .func(sync)?
++      .calls_at()
++      .into_iter()
++      .map(|(_, callee)| callee)
++      .take(3)
++      .collect::<Vec<_>>();
++   let &[global, store, third] = calls.as_slice() else {
++      return Err(format!("{sync:#x} makes only {} calls", calls.len()));
++   };
++   if third != copy {
++      return Err(format!(
++         "{sync:#x} calls {third:#x} before it reads the open folders"
++      ));
++   }
++
++   let filled = self_offsets(ix, sync, ix.isa.arg(0))?;
++   let expanded = one("the open folders' field", &filled)?;
++   let folder = loader(ix, FOLDER)?;
++   // `Rail` is reloaded past a branch there, so any base counts.
++   let first = ix.isa.arg(0);
++   let reads = ix.func(folder)?.flat_steps().iter().any(
++      |step| matches!(step.op, Op::Offset { reg, offset, .. } if Some(reg) == first && offset == expanded),
++   );
++   if !reads {
++      return Err(format!(
++         "{folder:#x} draws folders without self+{expanded:#x}"
++      ));
++   }
++   Ok(Folders {
++      expanded,
++      selected: selected(ix, folder)?,
++      global,
++      store,
++      set,
++      sync,
++   })
++}
++
++/// What draws a server or a folder of the server list.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct FolderRow {
++   /// `fn(out: &mut AnyElement, &Rail, index: usize, row: Row, u32, bool,
++   /// window, cx) -> out`, whose `row` starts with `usize::MAX` for a server.
++   pub draw:    usize,
++   /// Where a folder's `row` keeps its id.
++   pub id:      isize,
++   /// `fn(out, id: ElementId, open: bool, window, cx, ..) -> out`, how far the
++   /// folder is open, animated. It keeps that for each `id` in the window, a
++   /// `NamedInteger` whose integer is [`Self::key`] bytes in.
++   pub slide:   usize,
++   pub key:     usize,
++   /// `NamedInteger`'s tag, an `ElementId`'s first byte.
++   pub tag:     u8,
++   /// `fn(out, window, cx, folder: &u64, &progress) -> out`, which tells the
++   /// folder's servers how far it is open.
++   pub publish: usize,
++   /// `fn(window, cx, &[&settled, folder: &u64, &open])`, which tells them
++   /// whether it is done.
++   pub settle:  usize,
++}
++
++/// Finds [`FolderRow`], on builds that draw folders outside [`item`].
++///
++/// The id is what the set of open folders is asked about: its second argument
++/// points at a stack slot, which an earlier load of a whole word filled.
++pub fn folder_row(ix: &Index<'_>) -> Found<FolderRow> {
++   let expanded = folders(ix)?.expanded;
++   let draw = loader(ix, FOLDER)?;
++   if draw == item(ix)? {
++      return Err(format!("{draw:#x} draws folders with the other entries"));
++   }
++   let (set, id) = (ix.isa.arg(0), ix.isa.arg(1));
++   let steps = ix.func(draw)?.flat_steps();
++   let asked = steps
++      .iter()
++      .position(|step| {
++         matches!(step.op, Op::Offset { reg, offset, .. } if Some(reg) == set && offset == expanded)
++      })
++      .ok_or_else(|| format!("{draw:#x} never asks whether a folder is open"))?;
++   let slot = steps[asked..]
++      .iter()
++      .take_while(|step| !matches!(step.op, Op::Call(_)))
++      .find_map(|step| {
++         match step.op {
++            Op::Offset { reg, base, offset } if Some(reg) == id => Some((base, offset)),
++            _ => None,
++         }
++      })
++      .ok_or_else(|| format!("{draw:#x} asks about no folder on its stack"))?;
++   let mut loads = steps[..asked]
++      .windows(2)
++      .filter_map(|pair| {
++         match (&pair[0].op, &pair[1].op) {
++            (
++               &Op::Load {
++                  reg,
++                  offset: from,
++                  size: 8,
++                  ..
++               },
++               &Op::Store {
++                  value: Value::Reg(value),
++                  base,
++                  offset,
++                  size: 8,
++               },
++            ) if value == reg && (base, offset) == slot => Some(from),
++            _ => None,
++         }
++      })
++      .collect::<Vec<_>>();
++   loads.dedup();
++   // The name fills the id from its place to the end, so the integer sits
++   // between it and the tag.
++   let (tag, name) = elements::element_layout(ix)?.names[1];
++   let key = size_of::<u64>();
++   if name != key * 2 {
++      return Err(format!("a NamedInteger keeps its name at {name:#x}"));
++   }
++   let named = steps[asked..]
++      .iter()
++      .position(|step| {
++         matches!(step.op, Op::Store { value: Value::Imm(value), size: 1, .. } if value == u64::from(tag))
++      })
++      .ok_or_else(|| format!("{draw:#x} names nothing after a folder"))?;
++   // The three calls from there, the last two each handed the folder's slot.
++   let mut calls = Vec::new();
++   let mut given = None;
++   for step in &steps[asked + named..] {
++      match step.op {
++         Op::Offset { reg, base, offset } if (base, offset) == slot => given = Some(reg),
++         Op::Call(callee) => {
++            calls.push((callee, given.take()));
++            if calls.len() == 3 {
++               break;
++            }
++         },
++         _ => {},
++      }
++   }
++   let &[(slide, None), (publish, Some(by)), (settle, Some(_))] = calls.as_slice() else {
++      return Err(format!("{draw:#x} publishes no folder: {calls:x?}"));
++   };
++   if Some(by) != ix.isa.arg(3) {
++      return Err(format!("{publish:#x} takes the folder in another argument"));
++   }
++   for func in [slide, publish, settle] {
++      let caller = ix
++         .func(func)?
++         .callers()
++         .one("a step of a folder's drawing")?
++         .start;
++      if caller != draw {
++         return Err(format!("{func:#x} is called by {caller:#x}, not {draw:#x}"));
++      }
++   }
++   for func in [draw, slide, publish, settle] {
++      crate::locate::entry_hookable(ix, func)?;
++   }
++   Ok(FolderRow {
++      draw,
++      id: one("the folder id in a row", &loads)?,
++      slide,
++      key,
++      tag,
++      publish,
++      settle,
++   })
++}
++
++/// The distinct fields `func` takes the address of through `this`.
++fn self_offsets(ix: &Index<'_>, func: usize, this: Option<Reg>) -> Found<Vec<isize>> {
++   let this = this.ok_or("no register for self")?;
++   let mut found = Vec::new();
++   flow::follow(ix.isa, &ix.func(func)?.flat_steps(), this, |step, holds| {
++      if let Op::Offset { base, offset, .. } = step.op
++         && holds(base)
++      {
++         found.push(offset);
++      }
++   });
++   found.sort_unstable();
++   found.dedup();
++   Ok(found)
++}
++
++/// Where `Rail` keeps the server on screen: the tag and the id that `folder`,
++/// which draws a folder, loads from it before its first branch.
++fn selected(ix: &Index<'_>, folder: usize) -> Found<isize> {
++   let this = ix.isa.slot_arg(0).ok_or("no register for self")?;
++   let steps = ix.func(folder)?.flat_steps();
++   let end = steps
++      .iter()
++      .position(|step| matches!(step.op, Op::Branch(_)))
++      .unwrap_or(steps.len());
++   let mut loads = Vec::new();
++   flow::follow(ix.isa, &steps[..end], this, |step, holds| {
++      match step.op {
++         Op::Load {
++            base,
++            offset,
++            size: 8,
++            ..
++         } if holds(base) => loads.push(offset),
++         Op::LoadPair {
++            base,
++            offset,
++            size: 8,
++            ..
++         } if holds(base) => loads.extend([offset, offset + 8]),
++         _ => {},
++      }
++   });
++   match loads.as_slice() {
++      &[tag, id] if id == tag + 8 => Ok(tag),
++      _ => Err(format!("a folder first loads {loads:x?} from self")),
++   }
++}
++
+ /// Where a method of a `ListState` keeps its `RefCell`'s borrow count,
+ /// whether it borrows mutably, and the register holding the state: `s =
+ /// [self]`, then `[s+b]` checked against 0 and set to -1, or loaded and
