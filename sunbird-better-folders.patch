@@ -1,9 +1,9 @@
 diff --git a/crates/runtime-desktop/src/folder_sidebar.rs b/crates/runtime-desktop/src/folder_sidebar.rs
 new file mode 100644
-index 00000000..8ce84306
+index 00000000..2c9d11af
 --- /dev/null
 +++ b/crates/runtime-desktop/src/folder_sidebar.rs
-@@ -0,0 +1,509 @@
+@@ -0,0 +1,551 @@
 +//! A second column beside the server list with the open folders' servers, for
 +//! `phoenix.ui.showFolderSidebar`.
 +//!
@@ -33,6 +33,7 @@ index 00000000..8ce84306
 +      PoisonError,
 +      atomic::{
 +         AtomicBool,
++         AtomicUsize,
 +         Ordering,
 +      },
 +   },
@@ -100,8 +101,12 @@ index 00000000..8ce84306
 +/// Plugins that want the column.
 +static HOLDERS: Mutex<usize> = Mutex::new(0);
 +static WANTED: AtomicBool = AtomicBool::new(false);
-+/// Whether the column was drawn last, so the list is twice as wide.
-+static WIDE: AtomicBool = AtomicBool::new(false);
++/// How many columns the open folders are spread over at most.
++static COLUMNS_WANTED: AtomicUsize = AtomicUsize::new(1);
++/// How many columns were drawn last, so the list is that much wider.
++static COLUMNS_SHOWN: AtomicUsize = AtomicUsize::new(0);
++/// The most columns the open folders can be spread over.
++pub const MAX_COLUMNS: usize = 4;
 +
 +/// A folder's entry, as the list last drew it.
 +#[derive(Clone, Copy)]
@@ -226,13 +231,19 @@ index 00000000..8ce84306
 +   WIDTH.get().map_or(0.0, |width| unsafe { width() })
 +}
 +
-+/// How much wider the column makes the list.
-+pub fn extra() -> f32 {
-+   if WIDE.load(Ordering::Acquire) {
-+      list_width()
-+   } else {
-+      0.0
++/// Sets how many columns the open folders are spread over, one to
++/// [`MAX_COLUMNS`]. Folders go to the columns in the list's order, one each in
++/// turn, and only as many columns as there are open folders are drawn.
++pub fn set_columns(count: usize) {
++   let count = count.clamp(1, MAX_COLUMNS);
++   if COLUMNS_WANTED.swap(count, Ordering::AcqRel) != count {
++      crate::accessories::invalidate_discord_windows();
 +   }
++}
++
++/// How much wider the columns make the list.
++pub fn extra() -> f32 {
++   COLUMNS_SHOWN.load(Ordering::Acquire) as f32 * list_width()
 +}
 +
 +/// What the layout beside the list reads as its width.
@@ -374,9 +385,20 @@ index 00000000..8ce84306
 +      *last = shown;
 +      changed
 +   });
-+   let column = if drawn.is_empty() { None } else { build(drawn) };
-+   if WIDE.swap(column.is_some(), Ordering::AcqRel) != column.is_some() {
-+      // What is around the list was laid out with its old width.
++   let columns = COLUMNS_WANTED
++      .load(Ordering::Acquire)
++      .min(drawn.len());
++   let column = if drawn.is_empty() {
++      None
++   } else {
++      build(drawn, columns)
++   };
++   let columns = if column.is_some() { columns } else { 0 };
++   let mut changed = changed;
++   if COLUMNS_SHOWN.swap(columns, Ordering::AcqRel) != columns {
++      // What is around the list was laid out with its old width, and the
++      // folders' places in the columns moved.
++      changed = true;
 +      crate::accessories::invalidate_discord_windows();
 +   }
 +   if column.is_none() {
@@ -385,9 +407,29 @@ index 00000000..8ce84306
 +   (column, changed)
 +}
 +
-+fn build(drawn: Vec<RawAnyElement>) -> Option<RawDiv> {
++/// The columns of `drawn`, the open folders' entries in the list's order,
++/// dealt out one to each column in turn, side by side in one element.
++fn build(drawn: Vec<RawAnyElement>, columns: usize) -> Option<RawDiv> {
++   let columns = columns.max(1);
++   let mut buckets = (0..columns).map(|_| Vec::new()).collect::<Vec<_>>();
++   for (at, element) in drawn.into_iter().enumerate() {
++      buckets[at % columns].push(element);
++   }
++   let mut wrapper = gpui::h_row(0.0, false)?;
++   gpui::style_div(&mut wrapper, |s| {
++      s.length(s.at.size[0], zoomed(list_width() * columns as f32));
++      s.length(s.at.size[1], gpui::W_FULL);
++      s.float(s.at.flex_shrink, 0.0);
++   });
++   for (at, bucket) in buckets.into_iter().enumerate() {
++      wrapper = gpui::push_div(wrapper, build_one(bucket, at)?);
++   }
++   Some(wrapper)
++}
++
++fn build_one(drawn: Vec<RawAnyElement>, at: usize) -> Option<RawDiv> {
 +   let mut column = gpui::v_stack(0.0)?;
-+   if !modal::set_div_id(&mut column, "sunbird-folder-sidebar") {
++   if !modal::set_div_id(&mut column, &format!("sunbird-folder-sidebar-{at}")) {
 +      return None;
 +   }
 +   gpui::style_div(&mut column, |s| {
@@ -513,8 +555,21 @@ index 00000000..8ce84306
 +      server_list::invalidate();
 +   }
 +}
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 30030e1b..91ccba0d 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -1687,7 +1687,7 @@ pub fn style_div(div: &mut RawDiv, f: impl FnOnce(&Style)) {
+ 
+ /// Sets a fresh `Div`'s native hover background and gives GPUI a stable ID
+ /// to store hover state against. Without the ID, pointer motion won't redraw it.
+-#[cfg(all(windows, x86_desktop))]
++#[cfg(any(x86_desktop, arm64_desktop))]
+ pub fn hover_background(div: &mut RawDiv, id: &str, color: [f32; 4]) {
+    hover_style(div, id, |s| s.solid_background(color));
+ }
 diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
-index 450995f3..704a259b 100644
+index 450995f3..b258fba0 100644
 --- a/crates/runtime-desktop/src/holds.rs
 +++ b/crates/runtime-desktop/src/holds.rs
 @@ -45,6 +45,7 @@ pub enum Hold {
@@ -537,9 +592,9 @@ index 450995f3..704a259b 100644
  pub fn take(owner: &str, hold: Hold) -> Option<u64> {
     let taken = match hold {
        Hold::CollapsedChannels => sidebar::collapse(true),
-+      #[cfg(all(windows, x86_desktop))]
++      #[cfg(any(x86_desktop, arm64_desktop))]
 +      Hold::FolderSidebar => crate::folder_sidebar::show(true),
-+      #[cfg(not(all(windows, x86_desktop)))]
++      #[cfg(not(any(x86_desktop, arm64_desktop)))]
 +      Hold::FolderSidebar => false,
        Hold::ExpandRoles => roles::acquire(),
        Hold::StayAfterForward => forward::acquire(),
@@ -548,11 +603,11 @@ index 450995f3..704a259b 100644
           Hold::CollapsedChannels => {
              sidebar::collapse(false);
           },
-+         #[cfg(all(windows, x86_desktop))]
++         #[cfg(any(x86_desktop, arm64_desktop))]
 +         Hold::FolderSidebar => {
 +            crate::folder_sidebar::show(false);
 +         },
-+         #[cfg(not(all(windows, x86_desktop)))]
++         #[cfg(not(any(x86_desktop, arm64_desktop)))]
 +         Hold::FolderSidebar => {},
           Hold::StayAfterForward => forward::release(),
           Hold::OpenUnloadedUsers => user_link::release(),
@@ -579,7 +634,7 @@ index c0ed6092..d85c6eac 100644
     registry
        .shortcuts
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index ba316699..c5daf83b 100644
+index ba316699..5a552afd 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
 @@ -96,6 +96,7 @@ use crate::{
@@ -701,11 +756,11 @@ index ba316699..c5daf83b 100644
  
     let action_owner = plugin.to_owned();
     ui.set(
-@@ -2681,6 +2779,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+@@ -2681,6 +2779,23 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
           })?,
        )?;
     }
-+   #[cfg(all(windows, x86_desktop))]
++   #[cfg(any(x86_desktop, arm64_desktop))]
 +   if crate::folder_sidebar::ready() {
 +      let column_owner = plugin.to_owned();
 +      ui.set(
@@ -714,19 +769,26 @@ index ba316699..c5daf83b 100644
 +            hold_handle(&ctx, &column_owner, Hold::FolderSidebar)
 +         })?,
 +      )?;
++      ui.set(
++         "setFolderSidebarColumns",
++         Function::new(ctx.clone(), |count: u32| {
++            crate::folder_sidebar::set_columns(count as usize);
++            count.clamp(1, crate::folder_sidebar::MAX_COLUMNS as u32)
++         })?,
++      )?;
 +   }
     if forward::ready() {
        let stay_owner = plugin.to_owned();
        ui.set(
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index b5066186..6ef8877b 100644
+index b5066186..28bb4ea4 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
 @@ -86,6 +86,9 @@ mod roles;
  mod rows;
  mod safe_mode;
  mod selectable;
-+#[cfg(all(windows, x86_desktop))]
++#[cfg(any(x86_desktop, arm64_desktop))]
 +mod folder_sidebar;
 +mod server_folders;
  mod server_list;
@@ -739,7 +801,7 @@ index b5066186..6ef8877b 100644
 +   // Reads the folder's and the list's code, which `server_list` hooks.
 +   feature("server_folders", || server_folders::install(&ix));
     feature("server_list", || server_list::install(&image, &ix));
-+   #[cfg(all(windows, x86_desktop))]
++   #[cfg(any(x86_desktop, arm64_desktop))]
 +   feature("folder_sidebar", || folder_sidebar::install(&image, &ix));
     feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
     #[cfg(x86_desktop)]
@@ -797,7 +859,7 @@ index ead4eaf4..c3965119 100644
        #[cfg(x86_desktop)]
 diff --git a/crates/runtime-desktop/src/server_folders.rs b/crates/runtime-desktop/src/server_folders.rs
 new file mode 100644
-index 00000000..841aee6d
+index 00000000..e2a57eb2
 --- /dev/null
 +++ b/crates/runtime-desktop/src/server_folders.rs
 @@ -0,0 +1,307 @@
@@ -1009,7 +1071,7 @@ index 00000000..841aee6d
 +/// # Safety
 +///
 +/// `rail` is Discord's live `Rail`.
-+#[cfg(all(windows, x86_desktop))]
++#[cfg(any(x86_desktop, arm64_desktop))]
 +pub unsafe fn open(rail: *mut u8) -> Vec<u64> {
 +   table(rail)
 +      // SAFETY: forwarded from the caller.
@@ -1019,7 +1081,7 @@ index 00000000..841aee6d
 +
 +/// Where the list `rail` keeps its set of open folders: the words [`ids`]
 +/// reads.
-+#[cfg(all(windows, x86_desktop))]
++#[cfg(any(x86_desktop, arm64_desktop))]
 +pub fn table(rail: *mut u8) -> Option<*mut [usize; 4]> {
 +   let found = FOUND.get()?;
 +   Some(rail.wrapping_offset(found.folders.expanded).cast())
@@ -1109,7 +1171,7 @@ index 00000000..841aee6d
 +   }
 +}
 diff --git a/crates/runtime-desktop/src/server_list.rs b/crates/runtime-desktop/src/server_list.rs
-index 10bfc2f1..2812d403 100644
+index 10bfc2f1..843b215b 100644
 --- a/crates/runtime-desktop/src/server_list.rs
 +++ b/crates/runtime-desktop/src/server_list.rs
 @@ -62,7 +62,7 @@ pub struct Button {
@@ -1129,7 +1191,7 @@ index 10bfc2f1..2812d403 100644
 +      // SAFETY: Discord's own arguments to the list's render.
 +      unsafe { crate::server_folders::before_render(rail, cx) };
 +   }
-+   #[cfg(all(windows, x86_desktop))]
++   #[cfg(any(x86_desktop, arm64_desktop))]
 +   let column = match ORIGINAL.get() {
 +      Some(&item) if !rail.is_null() => {
 +         // SAFETY: Discord's own arguments to the list's render.
@@ -1150,9 +1212,9 @@ index 10bfc2f1..2812d403 100644
     // SAFETY: the trampoline runs the original with Phoenix's arguments.
 -   unsafe { (heights.render)(out, rail, window, cx) }
 +   let draw = || unsafe { (heights.render)(out, rail, window, cx) };
-+   #[cfg(not(all(windows, x86_desktop)))]
++   #[cfg(not(any(x86_desktop, arm64_desktop)))]
 +   return draw();
-+   #[cfg(all(windows, x86_desktop))]
++   #[cfg(any(x86_desktop, arm64_desktop))]
 +   {
 +      let returned = draw();
 +      if let Some(column) = column {
@@ -1170,15 +1232,24 @@ index 10bfc2f1..2812d403 100644
     // SAFETY: the trampoline runs the original with Phoenix's arguments.
 -   let returned = unsafe { original(out, rail, index, a3, a4, a5, a6, a7) };
 +   let draw = || unsafe { original(out, rail, index, a3, a4, a5, a6, a7) };
-+   #[cfg(not(all(windows, x86_desktop)))]
++   #[cfg(not(any(x86_desktop, arm64_desktop)))]
 +   let returned = draw();
-+   #[cfg(all(windows, x86_desktop))]
++   #[cfg(any(x86_desktop, arm64_desktop))]
 +   let returned = crate::folder_sidebar::entry(index, [a3, a4], draw);
     if index == HOME && !returned.is_null() {
        let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(returned)));
     }
+@@ -287,7 +318,7 @@ fn pill(button: &Button) -> Option<RawDiv> {
+       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+       s.solid_background(color_to_hsla(palette.bg_surface, None));
+    });
+-   #[cfg(all(windows, x86_desktop))]
++   #[cfg(any(x86_desktop, arm64_desktop))]
+    gpui::hover_background(
+       &mut pill,
+       &format!("sunbird-server-list-button-{}", button.id),
 diff --git a/crates/runtime-desktop/src/sidebar.rs b/crates/runtime-desktop/src/sidebar.rs
-index 94bafb93..0eeeca89 100644
+index 94bafb93..a77992cd 100644
 --- a/crates/runtime-desktop/src/sidebar.rs
 +++ b/crates/runtime-desktop/src/sidebar.rs
 @@ -59,6 +59,9 @@ thread_local! {
@@ -1186,7 +1257,7 @@ index 94bafb93..0eeeca89 100644
     /// collapsed. The settings save reads the width outside them.
     static LAYOUT: Cell<bool> = const { Cell::new(false) };
 +   /// Inside `publish`.
-+   #[cfg(all(windows, x86_desktop))]
++   #[cfg(any(x86_desktop, arm64_desktop))]
 +   static PUBLISHING: Cell<bool> = const { Cell::new(false) };
  }
  
@@ -1198,7 +1269,7 @@ index 94bafb93..0eeeca89 100644
 -   unsafe { width(root, cx) }
 +   let width = unsafe { width(root, cx) };
 +   // A second column widens what other views see, not the channel column.
-+   #[cfg(all(windows, x86_desktop))]
++   #[cfg(any(x86_desktop, arm64_desktop))]
 +   if PUBLISHING.get() {
 +      return width + crate::folder_sidebar::extra();
 +   }
@@ -1210,20 +1281,20 @@ index 94bafb93..0eeeca89 100644
  unsafe extern "C" fn publish_detour(root: *const c_void, target: *const c_void, cx: *const c_void) {
     let publish = *PUBLISH.wait();
     let outer = LAYOUT.replace(true);
-+   #[cfg(all(windows, x86_desktop))]
++   #[cfg(any(x86_desktop, arm64_desktop))]
 +   PUBLISHING.set(true);
     // SAFETY: forwards the publish's own arguments.
     unsafe { publish(root, target, cx) };
-+   #[cfg(all(windows, x86_desktop))]
++   #[cfg(any(x86_desktop, arm64_desktop))]
 +   PUBLISHING.set(false);
     LAYOUT.set(outer);
  }
  
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 25a10ed3..c2d0ed06 100644
+index 25a10ed3..2b591e28 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1680,6 +1680,19 @@ declare namespace Phoenix {
+@@ -1680,6 +1680,24 @@ declare namespace Phoenix {
      /// from before it, and a no-op where the server list could not be hooked. `update` changes the
      /// label (only `label` is read).
      addServerListButton?(options: { label: string; onPress(): void }): ButtonRemover;
@@ -1237,9 +1308,14 @@ index 25a10ed3..c2d0ed06 100644
 +    /// where the server list could not be hooked.
 +    setServerFolder?(folderId: string, open: boolean): boolean;
 +    /// Shows the servers of open folders in a second column beside the server list, where those
-+    /// folders then look closed, until the returned function runs. Windows only, and absent where
++    /// folders then look closed, until the returned function runs. Desktop only, and absent where
 +    /// the folders could not be hooked.
 +    showFolderSidebar?(): Remover;
++    /// How many columns the folder sidebar spreads the open folders over, 1 to 4 (default 1). Open
++    /// folders go to the columns in the server list's order, one each in turn, and only as many
++    /// columns as there are open folders are drawn. Returns the count used. Desktop only, present
++    /// with `showFolderSidebar`.
++    setFolderSidebarColumns?(count: number): number;
      /// A row in the message long-press menu, above Delete. The menu closes on press.
      addMessageAction(options: {
        label: string;

@@ -45,6 +45,22 @@ const settings = phoenix.settings.define({
       drawSidebar();
     },
   },
+  columns: {
+    type: "select",
+    title: "Folder columns",
+    description:
+      "How many columns the open folders are spread over beside the server list. Open folders go to the columns in the list's order, and a column only shows while a folder is in it. Needs this fork's Sunbird patch",
+    options: [
+      { value: "1", label: "1 column" },
+      { value: "2", label: "2 columns" },
+      { value: "3", label: "3 columns" },
+      { value: "4", label: "4 columns" },
+    ],
+    default: "1",
+    onChange() {
+      phoenix.ui.setFolderSidebarColumns?.(Number(settings.columns));
+    },
+  },
   closeOthers: {
     type: "switch",
     title: "One folder at a time",
@@ -319,6 +335,7 @@ let sidebar;
 function drawSidebar() {
   sidebar?.();
   sidebar = settings.sidebar ? phoenix.ui.showFolderSidebar?.() : undefined;
+  phoenix.ui.setFolderSidebarColumns?.(Number(settings.columns));
 }
 drawSidebar();
 
